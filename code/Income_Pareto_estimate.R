@@ -1,5 +1,4 @@
-# Pareto estimate for an open-ended top income bracket + income recode
-# Parker & Fenwick (1983)
+# Pareto estimate; Parker & Fenwick (1983)
 
 # ---- Pareto function ------------------------------------------------------
 # L_lower : lower bound of the second-highest bracket (e.g., 150000)
