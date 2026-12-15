@@ -3,3 +3,40 @@
 .RData
 .Ruserdata
 *.rds
+# ---- R / RStudio session files ----
+.Rproj.user/
+.Rhistory
+.RData
+.RData*
+.Ruserdata
+ 
+# ---- OS and Office temp files ----
+.DS_Store
+Thumbs.db
+~$*
+.~lock.*
+ 
+# ---- Generated R objects (rebuilt by scripts) ----
+*.rds
+# To keep a specific .rds that cannot be rebuilt, add an exception, for example:
+# !Anna SEM/AB_data.rds
+ 
+# ---- Knitted output (rebuilt by scripts) ----
+code/*.html
+code/*_files/
+ 
+# ---- Respondent-level or potentially identifying data (keep in secure storage) ----
+*.sav
+*.dta
+data/*appends-with-zip*
+person_level.csv
+attacc_long.csv
+species_long.csv
+ 
+# ---- Scratch files ----
+font_test.png
+rando_code.txt
+ 
+# ---- Optional: generated figures (remove the leading # to ignore) ----
+# figs/*.png
+ 
