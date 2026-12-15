@@ -1,0 +1,83 @@
+
+model {
+  for (r in 1:N) {
+    # 1. Species characteristics (within-species deviations); residuals correlated
+    M[r, 1:4] ~ dmnorm(muM[r, 1:4], Omega[1:4, 1:4])
+    for (k in 1:4) {
+      muM[r, k] <- aM[k] + inprod(B[k, 1:KM], ZM[pid[r], 1:KM])
+    }
+
+    # 2. Attitude (liking): characteristics + person-level predictors
+    att[r] ~ dnorm(muA[r], tauA)
+    muA[r] <- aA + inprod(Bat[1:KM], ZM[pid[r], 1:KM]) + inprod(cA[1:4], M[r, 1:4])
+
+    # 3. Hunting approval: ordered logit
+    y[r] ~ dcat(p[r, 1:5])
+    eta[r] <- u[pid[r]] + v[sid[r]] + dA * att[r] + inprod(bM[1:4], M[r, 1:4])
+    for (k in 1:4) {
+      logit(cum[r, k]) <- tau[k] - eta[r]
+    }
+    p[r, 1] <- cum[r, 1]
+    for (k in 2:4) {
+      p[r, k] <- cum[r, k] - cum[r, k - 1]
+    }
+    p[r, 5] <- 1 - cum[r, 4]
+  }
+
+# Person random intercepts: baseline approval, shifted by person-level predictors
+  for (i in 1:Np) {
+    u[i] ~ dnorm(muU[i], tauU)
+    muU[i] <- inprod(g[1:KA], ZA[i, 1:KA])
+  }
+
+  # Species random intercepts: explained by species means (only 18 species: descriptive)
+  for (j in 1:Ns) {
+    v[j] ~ dnorm(muV[j], tauV)
+    muV[j] <- inprod(dS[1:KS], SM[j, 1:KS])
+  }
+
+  # Priors
+  for (k in 1:4) {
+    aM[k] ~ dnorm(0, 0.1)
+    bM[k] ~ dnorm(0, 0.4)
+    cA[k] ~ dnorm(0, 0.4)
+    for (q in 1:KM) { B[k, q] ~ dnorm(0, 0.4) }
+  }
+  aA ~ dnorm(0, 0.1)
+  dA ~ dnorm(0, 0.4)
+  for (q in 1:KM) { Bat[q] ~ dnorm(0, 0.4) }
+  for (q in 1:KA) { g[q] ~ dnorm(0, 0.4) }
+  for (s in 1:KS) { dS[s] ~ dnorm(0, 1) }       # tighter: 18 species, correlated predictors
+
+  tau1 ~ dnorm(0, 0.1)
+  tau[1] <- tau1
+  for (k in 2:4) {
+    delta[k] ~ dnorm(0, 0.1) T(0, )
+    tau[k] <- tau[k - 1] + delta[k]
+  }
+
+  sdU ~ dt(0, 0.16, 1) T(0, )
+  tauU <- pow(sdU, -2)
+  sdV ~ dt(0, 0.16, 1) T(0, )
+  tauV <- pow(sdV, -2)
+  sdA ~ dunif(0, 5)
+  tauA <- pow(sdA, -2)
+
+  Omega[1:4, 1:4] ~ dwish(R[1:4, 1:4], 5)
+  Sigma[1:4, 1:4] <- inverse(Omega[1:4, 1:4])
+  for (k in 1:4) {
+    for (l in 1:4) {
+      rho[k, l] <- Sigma[k, l] / sqrt(Sigma[k, k] * Sigma[l, l])
+    }
+  }
+
+  # Effects of each person-level predictor on approval (logit units per SD)
+  for (q in 1:KM) {
+    ind_med[q]  <- inprod(B[1:4, q], bM[1:4])           # via characteristics
+    ind_att[q]  <- Bat[q] * dA                          # via attitude
+    ind_both[q] <- inprod(B[1:4, q], cA[1:4]) * dA      # via characteristics, then attitude
+    ind_tot[q]  <- ind_med[q] + ind_att[q] + ind_both[q]
+    tot[q]      <- g[q] + ind_tot[q]                    # direct + indirect
+  }
+}
+
