@@ -1,3 +1,8 @@
+## NOTE: if this EFA is ever used to refit the typology in code/03_typology.R,
+## read the naming warning in hunting_survey/CLAUDE.md first. Cluster labels are
+## assigned by centroid rank and do not survive a refit; the manuscript references
+## `cluster` ~78 times and every one changes meaning silently.
+
 ## =============================================================================
 ## Hunting Survey — Identity Block Data Reduction (rework)
 ## Replaces the PCA treatment in hunt_regress.Rmd.
