@@ -8,37 +8,44 @@ output: html_document:
   toc_float: true
 ---
 
-ANNA IS GOING TO MAKE A KEY FOR THE FOLLOWING CHANGE TO NUMERIC
-#knows a hunter, age, gender, education, income, region, metro status
-
-
 # Introduction
 
-Load libraries and pull in data from data_cleaning.R (personal_weights and species_responses). Also print out a column of variables and variable types so I can check on data before running it.
+This analysis uses structural equation modeling (SEM) to investigate relationships between personal values, wildlife-related attitudes, and support for hunting specific species. This analysis uses two datasets from the data_cleaning.R script: - 'personal_weights': individual level personal measurements - 'species_responses': indidivual responses about d
+
+```         
+ifferent wildlife species
+```
+
+The following code chunk loads required packages, imports the cleaned datasets, checks that the datasets contain matching respondents, and examines the structure and quality of the data before conducting an SEM.
+
+# 1. Load Packages and Import Data
 
 ```{r load data, echo=F, warning=T, message=T}
+#load packages
 library(here)
 library(tidyverse)
-library(ggrepel)
 library(psych)
 library(lavaan)
 library(knitr)
+library(jagsUI)
 
+#import cleaned datasets and retain only those who appear in both
 pers <- readRDS(here("data", "personal_weights.rds"))
 sp <- readRDS(here("data", "species_responses.rds")) %>%
   filter(vsid %in% pers$vsid)
 
+#examine dataset structure and variable characteristics
 summ <- function(df) tibble(
   variable = names(df),
   type = map_chr(df, ~ class(.x)[1]),
   pct_na = round(map_dbl(df, ~ mean(is.na(.x))) * 100, 1),
-  n_unique = map_int(df, ~ n_distinct(.x, na.rm = TRUE))
-)
+  n_unique = map_int(df, ~ n_distinct(.x, na.rm = TRUE)))
 
 print(summ(sp), n = Inf)
 print(summ(pers), n = Inf)
 
 ```
+
 Running some exploratory factor analysis on these characteristics. Trying 3 or 4 to see which works
 
 ```{r}
@@ -54,28 +61,31 @@ print (efa$loadings, cutoff = 0.3)
 
 efa$Phi
 ```
+
 Tried on both 3 and 4, 3 loads better. Edibility kind of sticks out on its own. Thinking of these final species-level boxes.
 
-1) Value (desire to see, WTP (see), WTP (hunt))
-2) Threat (danger, destructiveness)
-3) Commonness (familiarity, conservation status)
-4) Edibility
+1)  Value (desire to see, WTP (see), WTP (hunt))
+2)  Threat (danger, destructiveness)
+3)  Commonness (familiarity, conservation status)
+4)  Edibility
 
-
+All correlations (phi) are well under .6. The negative links with Value say that species people value more (want to see, think others would pay for) are seen as less threatening, and are less familiar and less common.
 
 Running another factor analysis on the personal/demographics data.
+
 ```{r}
 idvars <- grep("^identify_", names(pers), value = TRUE)
 fa.parallel(pers[, idvars], fa = "fa", cor = "poly")
 efa_id <- fa(pers[, idvars], nfactors = 2, cor = "poly", rotate = "oblimin")
 print(efa_id$loadings, cutoff = 0.3)
 ```
+
 Showing that there's a consumptive/land-based identity set and a non-consumptive set.
 
-1) MR1: hunters, ranchers, farmers, anglers, small business, landowners
-2) MR2: outdoor viewers, outdoor rec, environmentalists
+1)  MR1: hunters, ranchers, farmers, anglers, small business, landowners
+2)  MR2: outdoor viewers, outdoor rec, environmentalists
 
-Small business and landowners load below the rest,but I think it's fine.
+Small business and landowners load below the rest, but I think it's fine.
 
 Now trying to run a CFA on what we have so far.
 
@@ -97,4 +107,685 @@ standardizedSolution(fit) %>% filter(op == "~~", lhs != rhs)  # factor correlati
 
 efa_id$Phi
 table(pers$eats_meat, pers$game_meat_freq)
+```
+
+```{r}
+# Model-ready person file from demographics_recode.R.
+# (If your object is called demo_data, use: dat <- demo_data)
+dat <- readRDS(here("data", "demo_data.rds"))
+ 
+# -----------------------------------------------------------------------------
+# Variable groups
+# -----------------------------------------------------------------------------
+dem <- c("female", "age", "educ", "inc", "nonmetro", "hispanic",
+         "race_grp_Black", "race_grp_Asian", "race_grp_Other",
+         "region_Midwest", "region_South", "region_West")
+lifestyle <- c("has_pets", "eats_meat")
+exposure  <- c("hunt_exposure", "game_meat_freq")
+ 
+# Hunting exposure as one ordinal variable: 1 = does not know a hunter,
+# 2 = knows a hunter, 3 = hunts or has hunted (the two dummies are mutually exclusive)
+dat <- dat %>% mutate(hunt_exposure = 1 + knows_hunter + 2 * is_hunter)
+ 
+# -----------------------------------------------------------------------------
+# Missing data: complete cases on the observed covariates only.
+# Item-level missingness (a handful per scale) is handled by WLSMV listwise.
+# -----------------------------------------------------------------------------
+obs_vars <- c(dem, "political_ideology", lifestyle, exposure)
+dat_cc <- dat %>% filter(if_all(all_of(obs_vars), ~ !is.na(.x)))
+message("Complete cases on covariates: ", nrow(dat_cc), " of ", nrow(dat))
+ 
+# Compare the dropped respondents with the kept ones (should be similar)
+dat %>%
+  mutate(kept = vsid %in% dat_cc$vsid) %>%
+  group_by(kept) %>%
+  summarise(n = n(),
+            ideology = mean(political_ideology, na.rm = TRUE),
+            cns = mean(christian_nationalism_score, na.rm = TRUE),
+            mutualism = mean(wvo_mutualism, na.rm = TRUE),
+            domination = mean(wvo_domination, na.rm = TRUE)) %>%
+  print()
+ 
+# Put continuous predictors on a common scale (helps estimation)
+dat_cc <- dat_cc %>%
+  mutate(across(c(political_ideology, age, educ, inc), ~ as.numeric(scale(.x))))
+ 
+# -----------------------------------------------------------------------------
+# Measurement model (same as the CFA: three residual covariances for item pairs
+# that share content)
+# -----------------------------------------------------------------------------
+meas <- '
+  mutualism      =~ wvo_animal_rights + wvo_one_family + wvo_side_by_side
+  domination     =~ wvo_human_needs_priority + wvo_wildlife_for_use + wvo_kill_if_threat
+  cns            =~ cns_item1 + cns_item2 + cns_item3 + cns_item4 + cns_item5 + cns_item6
+  consumptive    =~ identify_hunters + identify_ranchers + identify_farmers +
+                    identify_small_business + identify_landowners + identify_anglers
+  nonconsumptive =~ identify_environmentalists + identify_outdoor_rec + identify_outdoor_viewers
+ 
+  identify_small_business ~~ identify_landowners
+  identify_ranchers       ~~ identify_farmers
+  identify_hunters        ~~ identify_anglers
+'
+ 
+# -----------------------------------------------------------------------------
+# Structural model, one block per equation
+# -----------------------------------------------------------------------------
+# TRUE: demographics -> pets / eats meat are modelled (needed for indirect effects).
+# FALSE: pets / eats meat are treated as exogenous covariates (simpler; use this if
+# the eats_meat equation will not converge, since only 91 people do not eat meat).
+lifestyle_endogenous <- TRUE
+ 
+rhs <- function(x) paste(x, collapse = " + ")
+ 
+p_pol  <- rhs(dem)
+p_expo <- rhs(c(dem, "political_ideology", "cns", lifestyle))
+p_id   <- rhs(c(dem, "political_ideology", "cns", lifestyle, exposure))
+p_wvo  <- rhs(c(dem, "political_ideology", "cns", lifestyle, exposure,
+                "consumptive", "nonconsumptive"))
+ 
+eq_life <- if (lifestyle_endogenous) {
+  paste0("has_pets  ~ ", p_pol, "\neats_meat ~ ", p_pol, "\n")
+} else ""
+ 
+struct <- paste0(
+  "# 1. Politics\n",
+  "political_ideology ~ ", p_pol, "\n",
+  "cns                ~ ", p_pol, "\n",
+  "political_ideology ~~ cns\n\n",
+  "# 2. Lifestyle\n", eq_life, "\n",
+  "# 3. Hunting exposure (correlated residuals, no arrow between them)\n",
+  "hunt_exposure  ~ ", p_expo, "\n",
+  "game_meat_freq ~ ", p_expo, "\n",
+  "hunt_exposure ~~ game_meat_freq\n\n",
+  "# 4. Social identity\n",
+  "consumptive    ~ ", p_id, "\n",
+  "nonconsumptive ~ ", p_id, "\n",
+  "consumptive ~~ nonconsumptive\n\n",
+  "# 5. Wildlife value orientations\n",
+  "mutualism  ~ ", p_wvo, "\n",
+  "domination ~ ", p_wvo, "\n",
+  "mutualism ~~ domination\n")
+ 
+cat(struct)   # read this once to confirm it matches the diagram
+ 
+# -----------------------------------------------------------------------------
+# Fit
+# -----------------------------------------------------------------------------
+ords <- c(paste0("cns_item", 1:6),
+          "wvo_animal_rights", "wvo_one_family", "wvo_side_by_side",
+          "wvo_human_needs_priority", "wvo_wildlife_for_use", "wvo_kill_if_threat",
+          "identify_hunters", "identify_ranchers", "identify_environmentalists",
+          "identify_farmers", "identify_small_business", "identify_landowners",
+          "identify_outdoor_rec", "identify_outdoor_viewers", "identify_anglers",
+          "hunt_exposure", "game_meat_freq")
+if (lifestyle_endogenous) ords <- c(ords, lifestyle)
+ 
+fit <- sem(paste(meas, struct), data = dat_cc, ordered = ords,
+           estimator = "WLSMV")
+ 
+# -----------------------------------------------------------------------------
+# Output
+# -----------------------------------------------------------------------------
+print(round(fitMeasures(fit, c("cfi.scaled", "tli.scaled", "rmsea.scaled", "srmr")), 3))
+ 
+# R-squared for the endogenous variables
+print(round(inspect(fit, "r2"), 3))
+ 
+# Structural paths (standardized), significant ones first
+paths <- standardizedSolution(fit) %>%
+  filter(op == "~") %>%
+  select(outcome = lhs, predictor = rhs, est.std, se, pvalue) %>%
+  arrange(pvalue)
+ 
+paths <- paths %>% as_tibble()
+paths %>% filter(pvalue < 0.05) %>% print(n = Inf)
+ 
+# Full table, saved for reference
+write.csv(paths, here("data", "person_model_paths.csv"), row.names = FALSE)
+```
+
+```{r}
+# Residual correlation between the identity factors, after controlling the predictors
+standardizedSolution(fit) %>% filter(op == "~~", lhs == "consumptive", rhs == "nonconsumptive")
+
+# Refit block 5 with both identities, then each alone
+fit_variant <- function(id_in_wvo) {
+  p <- rhs(c(dem, "political_ideology", "cns", lifestyle, exposure, id_in_wvo))
+  s <- sub("(?s)# 5\\..*$", "", struct, perl = TRUE)   # struct without block 5
+  s <- paste0(s, "# 5. Wildlife value orientations\n",
+              "mutualism  ~ ", p, "\ndomination ~ ", p, "\nmutualism ~~ domination\n")
+  sem(paste(meas, s), data = dat_cc, ordered = ords, estimator = "WLSMV")
+}
+
+variants <- list(both = c("consumptive", "nonconsumptive"),
+                 cons_only = "consumptive",
+                 noncons_only = "nonconsumptive")
+fits <- lapply(variants, fit_variant)
+
+map_dfr(fits, ~ standardizedSolution(.x) %>%
+          filter(op == "~", lhs %in% c("mutualism", "domination"),
+                 rhs %in% c("consumptive", "nonconsumptive")) %>%
+          select(lhs, rhs, est.std, se), .id = "model") %>%
+  as_tibble() %>% print(n = Inf)
+```
+
+```{r}
+zs <- function(x) as.numeric(scale(x))
+
+# -----------------------------------------------------------------------------
+# A. PERSON-LEVEL SCORES (run once; needs `fit` and `dat_cc` in the session)
+# -----------------------------------------------------------------------------
+if (exists("fit") && exists("dat_cc")) {
+  # lavaan (WLSMV) drops respondents with a missing indicator by default, so the
+  # scores correspond to a subset of dat_cc rows; case.idx says which rows.
+ ords_items <- setdiff(ords, c("hunt_exposure", "game_meat_freq", "has_pets", "eats_meat"))
+fit_meas   <- cfa(meas, data = dat_cc, ordered = ords_items, estimator = "WLSMV")
+
+idx    <- lavInspect(fit_meas, "case.idx")
+scores <- as_tibble(lavPredict(fit_meas))
+stopifnot(nrow(scores) == length(idx))
+person_scores <- dat_cc[idx, ] %>%
+  transmute(vsid, political_ideology, hunt_exposure, game_meat_freq) %>%
+  bind_cols(scores %>% transmute(mutualism, domination, cns,
+              id_sum  = zs(consumptive) + zs(nonconsumptive),
+              id_diff = zs(consumptive) - zs(nonconsumptive)))
+print(round(cor(person_scores[, -1]), 2))
+saveRDS(person_scores, here("data", "person_scores.rds"))
+}
+
+# -----------------------------------------------------------------------------
+# B. MODEL DATA
+# -----------------------------------------------------------------------------
+test_run <- FALSE     # TRUE = 400 random people, short chains (use to debug); FALSE = full run
+
+sp <- readRDS(here("data", "species_responses.rds")) %>%
+  filter(vsid %in% dat$vsid)          # weighted respondents only
+
+# Sanity check: the WTP fix is in the file (should be about 73% missing, like the other Q3-Q10 items)
+round(mean(is.na(sp$wtp_hunt)) * 100, 1)
+
+zs <- function(x) as.numeric(scale(x))
+
+sp <- sp %>%
+  mutate(
+    value_c      = rowMeans(cbind(zs(desire_to_see), zs(wtp_view), zs(wtp_hunt))),
+    threat_c     = rowMeans(cbind(zs(danger_humans), zs(destructive_property))),
+    commonness_c = rowMeans(cbind(zs(familiarity), zs(conservation_status))),
+    edibility_z  = zs(edibility),
+    attitude_z   = zs(attitude)) %>%
+  group_by(species) %>%
+  mutate(across(c(value_c, threat_c, commonness_c, edibility_z, attitude_z),
+                list(m = ~ mean(.x, na.rm = TRUE),
+                     w = ~ .x - mean(.x, na.rm = TRUE)),
+                .names = "{.col}_{.fn}")) %>%
+  ungroup()
+
+saveRDS(sp, here("data", "species_composites.rds"))
+
+
+person_scores <- readRDS(here("data", "person_scores.rds"))
+sp            <- readRDS(here("data", "species_composites.rds"))
+
+# Person-level predictors in the species-level equations
+pred_med    <- c("mutualism", "domination", "id_sum", "id_diff",
+                 "hunt_exposure", "game_meat_freq")   # -> characteristics, attitude, approval
+pred_direct <- c("political_ideology", "cns")         # extra direct paths on baseline approval
+pred_appr   <- c(pred_med, pred_direct)               # first columns MUST equal pred_med
+
+med_cols  <- c("value_c_w", "threat_c_w", "commonness_c_w", "edibility_z_w")
+lab_med   <- c("value", "threat", "commonness", "edibility")
+spec_cols <- c("attitude_z_m", "value_c_m", "threat_c_m", "commonness_c_m", "edibility_z_m")
+lab_spec  <- c("attitude", "value", "threat", "commonness", "edibility")
+
+# Rows where everything is observed (the 5-species subset, minus item gaps)
+md <- sp %>%
+  filter(vsid %in% person_scores$vsid) %>%
+  filter(if_all(all_of(c(med_cols, "attitude_z_w", "hunting_approval")), ~ !is.na(.x)))
+
+if (test_run) {
+  set.seed(1)
+  keep <- sample(unique(md$vsid), 400)
+  md <- md %>% filter(vsid %in% keep)
+}
+
+pers <- person_scores %>% filter(vsid %in% md$vsid)
+pid  <- match(md$vsid, pers$vsid)
+
+spec <- sp %>%
+  filter(species %in% md$species) %>%
+  distinct(species, across(all_of(spec_cols))) %>%
+  arrange(species)
+stopifnot(nrow(spec) == n_distinct(md$species))
+sid <- match(md$species, spec$species)
+
+zmat <- function(df, cols) {
+  apply(as.matrix(df[, cols]), 2, function(x) (x - mean(x)) / sd(x))
+}
+ZM  <- zmat(pers, pred_med)
+ZA  <- zmat(pers, pred_appr)
+SM  <- zmat(spec, spec_cols)
+M   <- zmat(md, med_cols)
+att <- zs(md$attitude_z_w)
+
+message("Rows: ", nrow(md), " | people: ", nrow(pers), " | species: ", nrow(spec))
+print(table(md$hunting_approval))     # all five categories should appear
+
+jdat <- list(
+  y = md$hunting_approval, N = nrow(md), pid = pid, sid = sid,
+  Np = nrow(pers), Ns = nrow(spec),
+  M = M, att = att, ZM = ZM, ZA = ZA, SM = SM,
+  KM = ncol(ZM), KA = ncol(ZA), KS = ncol(SM),
+  R = diag(4) / 5)
+
+# -----------------------------------------------------------------------------
+# C. THE MODEL
+# -----------------------------------------------------------------------------
+writeLines("
+model {
+  for (r in 1:N) {
+    # 1. Species characteristics (within-species deviations); residuals correlated
+    M[r, 1:4] ~ dmnorm(muM[r, 1:4], Omega[1:4, 1:4])
+    for (k in 1:4) {
+      muM[r, k] <- aM[k] + inprod(B[k, 1:KM], ZM[pid[r], 1:KM])
+    }
+
+    # 2. Attitude (liking): characteristics + person-level predictors
+    att[r] ~ dnorm(muA[r], tauA)
+    muA[r] <- aA + inprod(Bat[1:KM], ZM[pid[r], 1:KM]) + inprod(cA[1:4], M[r, 1:4])
+
+    # 3. Hunting approval: ordered logit
+    y[r] ~ dcat(p[r, 1:5])
+    eta[r] <- u[pid[r]] + v[sid[r]] + dA * att[r] + inprod(bM[1:4], M[r, 1:4])
+    for (k in 1:4) {
+      logit(cum[r, k]) <- tau[k] - eta[r]
+    }
+    p[r, 1] <- cum[r, 1]
+    for (k in 2:4) {
+      p[r, k] <- cum[r, k] - cum[r, k - 1]
+    }
+    p[r, 5] <- 1 - cum[r, 4]
+  }
+
+# Person random intercepts: baseline approval, shifted by person-level predictors
+  for (i in 1:Np) {
+    u[i] ~ dnorm(muU[i], tauU)
+    muU[i] <- inprod(g[1:KA], ZA[i, 1:KA])
+  }
+
+  # Species random intercepts: explained by species means (only 18 species: descriptive)
+  for (j in 1:Ns) {
+    v[j] ~ dnorm(muV[j], tauV)
+    muV[j] <- inprod(dS[1:KS], SM[j, 1:KS])
+  }
+
+  # Priors
+  for (k in 1:4) {
+    aM[k] ~ dnorm(0, 0.1)
+    bM[k] ~ dnorm(0, 0.4)
+    cA[k] ~ dnorm(0, 0.4)
+    for (q in 1:KM) { B[k, q] ~ dnorm(0, 0.4) }
+  }
+  aA ~ dnorm(0, 0.1)
+  dA ~ dnorm(0, 0.4)
+  for (q in 1:KM) { Bat[q] ~ dnorm(0, 0.4) }
+  for (q in 1:KA) { g[q] ~ dnorm(0, 0.4) }
+  for (s in 1:KS) { dS[s] ~ dnorm(0, 1) }       # tighter: 18 species, correlated predictors
+
+  tau1 ~ dnorm(0, 0.1)
+  tau[1] <- tau1
+  for (k in 2:4) {
+    delta[k] ~ dnorm(0, 0.1) T(0, )
+    tau[k] <- tau[k - 1] + delta[k]
+  }
+
+  sdU ~ dt(0, 0.16, 1) T(0, )
+  tauU <- pow(sdU, -2)
+  sdV ~ dt(0, 0.16, 1) T(0, )
+  tauV <- pow(sdV, -2)
+  sdA ~ dunif(0, 5)
+  tauA <- pow(sdA, -2)
+
+  Omega[1:4, 1:4] ~ dwish(R[1:4, 1:4], 5)
+  Sigma[1:4, 1:4] <- inverse(Omega[1:4, 1:4])
+  for (k in 1:4) {
+    for (l in 1:4) {
+      rho[k, l] <- Sigma[k, l] / sqrt(Sigma[k, k] * Sigma[l, l])
+    }
+  }
+
+  # Effects of each person-level predictor on approval (logit units per SD)
+  for (q in 1:KM) {
+    ind_med[q]  <- inprod(B[1:4, q], bM[1:4])           # via characteristics
+    ind_att[q]  <- Bat[q] * dA                          # via attitude
+    ind_both[q] <- inprod(B[1:4, q], cA[1:4]) * dA      # via characteristics, then attitude
+    ind_tot[q]  <- ind_med[q] + ind_att[q] + ind_both[q]
+    tot[q]      <- g[q] + ind_tot[q]                    # direct + indirect
+  }
+}
+", con = here("species_model.jags"))
+
+# -----------------------------------------------------------------------------
+# D. FIT
+# -----------------------------------------------------------------------------
+inits <- function() list(tau1 = -2, sdU = 1, sdV = 0.5, sdA = 1, Omega = diag(4))
+
+params <- c("aM", "B", "bM", "cA", "aA", "Bat", "dA", "g", "dS", "tau",
+            "sdU", "sdV", "sdA", "rho", "v",
+            "ind_med", "ind_att", "ind_both", "ind_tot", "tot")
+
+n_iter <- if (test_run) 1500 else 6000
+n_burn <- if (test_run) 750  else 3000
+
+fit_j <- jags(data = jdat, inits = inits, parameters.to.save = params,
+              model.file = here("species_model.jags"),
+              n.chains = 3, n.adapt = 500, n.iter = n_iter, n.burnin = n_burn,
+              n.thin = 2, parallel = FALSE)
+
+ saveRDS(fit_j, here("data", if (test_run) "jags_fit_test.rds" else "jags_fit.rds"))
+
+# -----------------------------------------------------------------------------
+# E. CONVERGENCE AND LABELED RESULTS
+# -----------------------------------------------------------------------------
+S <- as.data.frame(fit_j$summary) %>%
+  rownames_to_column("param") %>%
+  as_tibble()
+
+# Convergence: Rhat should be < 1.05 and n.eff in the hundreds
+message("Largest Rhat: ", round(max(S$Rhat, na.rm = TRUE), 3))
+S %>% filter(Rhat > 1.05) %>% select(param, mean, Rhat, n.eff) %>% print(n = 30)
+
+idx1 <- function(x) as.integer(str_match(x, "\\[(\\d+)\\]")[, 2])
+show <- function(df) df %>% select(any_of(c("what", "mean", "sd", "2.5%", "97.5%", "overlap0")))
+
+# Person-level predictor -> characteristic paths (B[k, q])
+B_tab <- S %>% filter(str_detect(param, "^B\\[")) %>%
+  mutate(k = as.integer(str_match(param, "\\[(\\d+),")[, 2]),
+         q = as.integer(str_match(param, ",(\\d+)\\]")[, 2]),
+         what = paste(pred_med[q], "->", lab_med[k]))
+print(show(B_tab), n = Inf)
+
+# Characteristic -> approval (bM), characteristic -> attitude (cA), attitude -> approval (dA)
+print(show(S %>% filter(str_detect(param, "^bM\\[")) %>% mutate(what = paste(lab_med[idx1(param)], "-> approval"))))
+print(show(S %>% filter(str_detect(param, "^cA\\[")) %>% mutate(what = paste(lab_med[idx1(param)], "-> attitude"))))
+print(show(S %>% filter(param == "dA") %>% mutate(what = "attitude -> approval")))
+
+# Direct, indirect, and total effects of each person-level predictor on approval
+eff <- bind_rows(
+  S %>% filter(str_detect(param, "^g\\[")) %>% mutate(effect = "direct"),
+  S %>% filter(str_detect(param, "^ind_tot\\[")) %>% mutate(effect = "indirect"),
+  S %>% filter(str_detect(param, "^tot\\[")) %>% mutate(effect = "total")) %>%
+  mutate(q = idx1(param), predictor = pred_appr[q]) %>%
+  filter(q <= length(pred_med) | effect == "direct") %>%
+  mutate(what = paste(predictor, effect)) %>%
+  arrange(q, effect)
+print(show(eff), n = Inf)
+
+# Species-level paths (descriptive: only 18 species)
+print(show(S %>% filter(str_detect(param, "^dS\\[")) %>% mutate(what = paste("species mean", lab_spec[idx1(param)]))))
+
+# Between-person and between-species variation in baseline approval
+print(show(S %>% filter(param %in% c("sdU", "sdV", "sdA")) %>% mutate(what = param)))
+```
+
+```{r sem-diagram, echo=FALSE, fig.width=16, fig.height=12, out.width="100%"}
+
+library(DiagrammeR)
+library(dplyr)
+library(tibble)
+
+# Extract posterior summary from your jagsUI model
+S <- as.data.frame(fit_j$summary)
+
+results <- S %>%
+  tibble::rownames_to_column("parameter")
+
+# Helper to retrieve posterior estimates
+get_est <- function(parameter, column) {
+  results[[column]][match(parameter, results$parameter)]
+}
+
+# Predictor names and species-characteristic names
+pred_med <- c(
+  "Mutualism",
+  "Domination",
+  "Identity strength",
+  "Identity difference",
+  "Hunting exposure",
+  "Game-meat frequency"
+)
+
+pred_all <- c(
+  pred_med,
+  "Political ideology",
+  "CNS"
+)
+
+characteristics <- c(
+  "Value",
+  "Threat",
+  "Commonness",
+  "Edibility"
+)
+
+# Build a table of all estimated structural paths
+paths <- bind_rows(
+
+  # Person predictors -> species perceptions (B)
+  expand_grid(
+    from = pred_med,
+    to = characteristics
+  ) %>%
+    mutate(
+      q = match(from, pred_med),
+      k = match(to, characteristics),
+      parameter = paste0("B[", k, ",", q, "]"),
+      equation = paste0("Perception: ", to)
+    ),
+
+  # Person predictors -> attitude (Bat)
+  tibble(
+    from = pred_med,
+    to = "Attitude",
+    parameter = paste0("Bat[", 1:6, "]"),
+    equation = "Attitude"
+  ),
+
+  # Species perceptions -> attitude (cA)
+  tibble(
+    from = characteristics,
+    to = "Attitude",
+    parameter = paste0("cA[", 1:4, "]"),
+    equation = "Attitude"
+  ),
+
+  # Species perceptions -> hunting approval (bM)
+  tibble(
+    from = characteristics,
+    to = "Hunting approval",
+    parameter = paste0("bM[", 1:4, "]"),
+    equation = "Hunting approval"
+  ),
+
+  # Attitude -> hunting approval
+  tibble(
+    from = "Attitude",
+    to = "Hunting approval",
+    parameter = "dA",
+    equation = "Hunting approval"
+  ),
+
+  # Person predictors -> person random intercept
+  tibble(
+    from = pred_all,
+    to = "Person random intercept",
+    parameter = paste0("g[", 1:8, "]"),
+    equation = "Person random intercept"
+  ),
+
+  # Species-level means -> species random intercept
+  tibble(
+    from = c(
+      "Mean attitude",
+      "Mean value",
+      "Mean threat",
+      "Mean commonness",
+      "Mean edibility"
+    ),
+    to = "Species random intercept",
+    parameter = paste0("dS[", 1:5, "]"),
+    equation = "Species random intercept"
+  )
+)
+
+# Add posterior means and credible intervals
+paths <- paths %>%
+  mutate(
+    beta = get_est(parameter, "mean"),
+    lower = get_est(parameter, "2.5%"),
+    upper = get_est(parameter, "97.5%")
+  )
+
+# Keep only paths with credible intervals excluding zero
+paths_sig <- paths %>%
+  filter(lower > 0 | upper < 0) %>%
+  mutate(
+    direction = ifelse(beta > 0, "positive", "negative"),
+    color = ifelse(beta > 0, "#2166AC", "#B2182B")
+  )
+
+# Scale arrow widths within each outcome equation
+paths_sig <- paths_sig %>%
+  group_by(equation) %>%
+  mutate(
+    max_beta = max(abs(beta)),
+    arrow_width = 1 + 4 * abs(beta) / max_beta
+  ) %>%
+  ungroup()
+
+# Create Graphviz edge statements
+edge_code <- paths_sig %>%
+  mutate(
+    edge = sprintf(
+      '"%s" -> "%s" [label="%.2f", color="%s",
+       fontcolor="%s", penwidth=%.2f];',
+      from, to, beta, color, color, arrow_width
+    )
+  ) %>%
+  pull(edge)
+
+# Fixed-effect connections from random intercepts to approval
+random_effect_edges <- c(
+  '"Person random intercept" -> "Hunting approval"
+    [label="1.00", color="gray40", penwidth=1.5];',
+  '"Species random intercept" -> "Hunting approval"
+    [label="1.00", color="gray40", penwidth=1.5];'
+)
+
+# Node definitions
+nodes <- c(
+  # Identity dimensions and derived scores
+  '"Consumptive identity" [shape=ellipse, style=filled, fillcolor="#E8E8E8"];',
+  '"Non-consumptive identity" [shape=ellipse, style=filled, fillcolor="#E8E8E8"];',
+  '"Identity strength" [shape=box];',
+  '"Identity difference" [shape=box];',
+
+  # Person-level predictors
+  '"Mutualism" [shape=box];',
+  '"Domination" [shape=box];',
+  '"Hunting exposure" [shape=box];',
+  '"Game-meat frequency" [shape=box];',
+  '"Political ideology" [shape=box];',
+  '"CNS" [shape=box];',
+
+  # Perceptions and attitude
+  '"Value" [shape=box];',
+  '"Threat" [shape=box];',
+  '"Commonness" [shape=box];',
+  '"Edibility" [shape=box];',
+  '"Attitude" [shape=box];',
+
+  # Species means
+  '"Mean attitude" [shape=box, style=filled, fillcolor="#F0F0F0"];',
+  '"Mean value" [shape=box, style=filled, fillcolor="#F0F0F0"];',
+  '"Mean threat" [shape=box, style=filled, fillcolor="#F0F0F0"];',
+  '"Mean commonness" [shape=box, style=filled, fillcolor="#F0F0F0"];',
+  '"Mean edibility" [shape=box, style=filled, fillcolor="#F0F0F0"];',
+
+  # Random effects and outcome
+  '"Person random intercept" [shape=ellipse];',
+  '"Species random intercept" [shape=ellipse];',
+  '"Hunting approval" [shape=box, style=filled, fillcolor="#FFF2CC"];'
+)
+
+# Unestimated score-construction relationships:
+# These are not JAGS structural coefficients.
+score_edges <- c(
+  '"Consumptive identity" -> "Identity strength"
+    [style=dashed, color="gray60", label="score construction"];',
+  '"Non-consumptive identity" -> "Identity strength"
+    [style=dashed, color="gray60"];',
+  '"Consumptive identity" -> "Identity difference"
+    [style=dashed, color="gray60"];',
+  '"Non-consumptive identity" -> "Identity difference"
+    [style=dashed, color="gray60"];'
+)
+
+# Assemble the diagram
+dot_code <- paste0(
+  'digraph SEM {
+    graph [rankdir=LR, overlap=false, splines=true,
+           nodesep=1.2, ranksep=2.0]
+    node [fontname="Arial", fontsize=28, margin=0.35]
+    edge [fontname="Arial", fontsize=22, arrowsize=1.5]
+
+    ',
+  paste(nodes, collapse = "\n"),
+  "\n",
+  paste(score_edges, collapse = "\n"),
+  "\n",
+  paste(edge_code, collapse = "\n"),
+  "\n",
+  paste(random_effect_edges, collapse = "\n"),
+  "\n}"
+)
+
+# Draw the diagram
+# Make the diagram much larger and easier to read
+dot_code <- gsub(
+  'fontsize=10',
+  'fontsize=24',
+  dot_code,
+  fixed = TRUE
+)
+
+dot_code <- gsub(
+  'fontsize=9',
+  'fontsize=20',
+  dot_code,
+  fixed = TRUE
+)
+
+dot_code <- gsub(
+  'nodesep=0.45',
+  'nodesep=1.0',
+  dot_code,
+  fixed = TRUE
+)
+
+dot_code <- gsub(
+  'ranksep=0.9',
+  'ranksep=1.8',
+  dot_code,
+  fixed = TRUE
+)
+
+grViz(dot_code) %>%
+  htmlwidgets::onRender("
+    function(el, x) {
+      el.style.width = '100%';
+      el.style.height = '1100px';
+      el.style.overflow = 'auto';
+    }
+  ")
+
 ```
