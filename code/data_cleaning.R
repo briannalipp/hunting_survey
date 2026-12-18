@@ -5,6 +5,7 @@
 library(here)
 library(tidyverse)
 library(srvyr)
+library(zipcodeR)
 
 # -----------------------------------------------------------------------------
 # PULL IN DATA
@@ -101,8 +102,7 @@ species_responses <- species_responses %>%
     wtp_hunt             = likert_to_num(Q7, lv_wtp),
     wtp_view             = likert_to_num(Q8, lv_wtp),
     danger_humans        = likert_to_num(Q9, lv_danger),
-    destructive_property = likert_to_num(Q10, lv_destructive),
-    discrepancy_score    = hunting_approval - attitude) %>%
+    destructive_property = likert_to_num(Q10, lv_destructive)) %>%
   select(
     vsid,
     species,
@@ -223,12 +223,21 @@ wvo_df <- wvo_df %>%
         wvo_wildlife_for_use,
         wvo_kill_if_threat), na.rm = TRUE))
 
-###   Identity    ###
+### Identity (Individual Sub-Categories + Composite Indices) ###
 identity_labels <- c(
   Q24_1 = "identify_hunters", Q24_2 = "identify_ranchers", Q24_3 = "identify_environmentalists",
   Q24_4 = "identify_farmers", Q24_5 = "identify_small_business", Q24_6 = "identify_landowners",
   Q24_7 = "identify_outdoor_rec", Q24_8 = "identify_outdoor_viewers", Q24_9 = "identify_anglers")
-identity_df <- recode_block(data, vsid, identity_labels, lv_identify)
+
+#THIS HARD CODES INTO CONSUMPTIVE AND NONCONSUMPTIVE. WE WILL NEED TO CHANGE THIS POST EFA IF THAT COMES OUT DIFFERENTLY.
+identity_df <- recode_block(data, vsid, identity_labels, lv_identify) %>%
+  mutate(
+    id_consumptive = rowMeans(
+      cbind(identify_hunters, identify_anglers, identify_ranchers, identify_farmers, identify_landowners, identify_small_business),
+      na.rm = TRUE),
+    id_nonconsumptive = rowMeans(
+      cbind(identify_environmentalists, identify_outdoor_rec, identify_outdoor_viewers),
+      na.rm = TRUE))
 
 ###   Christian Nationalism   ###
 cns_labels <- setNames(paste0("cns_item", 1:6), paste0("Q32_", 1:6))
@@ -249,37 +258,119 @@ personal <- personal %>%
   left_join(identity_df, by = "vsid") %>%
   left_join(cns_df, by = "vsid")
 
-### Demographics ###
+### Survey Demographics ###
 demo_survey <- data %>%
   transmute(
     vsid,
     has_pets              = Q25 == "Yes",
-    game_meat_freq        = likert_to_num(Q26, lv_game_freq),
-    hunter_status         = factor(
-      Q27,
-      levels = c(
-        "No",
+    game_meat_freq_num    = likert_to_num(Q26, lv_game_freq),
+    # Binary Game Meat Frequency: 0 = Never, 1 = Any consumption (Once/twice a year or more)
+    eats_game_meat        = case_when(
+      is.na(game_meat_freq_num) ~ NA_real_,
+      game_meat_freq_num > 1    ~ 1,
+      TRUE                      ~ 0),
+    # Binary Hunter Status: "No" vs. "Know a hunter" (includes hunting personally)
+    hunter_status         = case_when(
+      trimws(Q27) == "No" ~ 0,
+      trimws(Q27) %in% c(
         "Yes, I know someone who hunts",
-        "Yes, I hunt or have hunted in the past")),
+        "Yes, I hunt or have hunted in the past") ~ 1,
+      TRUE ~ NA_real_),
     interested_in_hunting = likert_to_num(Q28_1, lv_agree5),
     hunted_species_raw    = Q29,
     eats_meat             = Q30 == "Yes, I eat meat",
-    political_ideology    = as.numeric(Q31_1)) %>%        #0 (very conservative) to 100 (very liberal)
+    political_ideology    = as.numeric(Q31_1) # 0 (very conservative) to 100 (very liberal)
+  ) %>%
   mutate(
     hunted_ungulates       = str_detect(hunted_species_raw, "Ungulates"),
     hunted_birds_smallgame = str_detect(hunted_species_raw, "Birds or small game"),
     hunted_predators       = str_detect(hunted_species_raw, "Predators"))
 
 personal <- personal %>%
-  left_join(demo_survey, by  = "vsid")
+  left_join(demo_survey, by = "vsid")
 
-#Join in the demographics VeraSight gave us
-VS_demo <- read.csv(here("data", "demographics.csv"),
-                    stringsAsFactors = FALSE)
+
+# -----------------------------------------------------------------------------
+# VERASIGHT DEMOGRAPHICS RECODING
+# -----------------------------------------------------------------------------
+#VS_demo <- read.csv(here("data", "demographics.csv"), stringsAsFactors = FALSE)
+zip_demo_raw <- readRDS(here("data", "zipcode.rds"))
+
+zip_lookup <- zipcodeR::zip_code_db %>%
+  distinct(zipcode, .keep_all = TRUE) %>%
+  select(zipcode, population_density)
+
+VS_demo_clean <- zip_demo_raw %>%
+  mutate(
+    # 1. AGE (Continuous midpoints)
+    age_cont = case_when(
+      is.na(age_group4) | trimws(as.character(age_group4)) == "" ~ NA_real_,
+      age_group4 == "18-29" ~ 24,
+      age_group4 == "30-49" ~ 40,
+      age_group4 == "50-64" ~ 57.5,
+      age_group4 == "65+"   ~ 74,
+      TRUE ~ NA_real_),
+    
+    # 2. ZIP CODE (First 5 digits)
+    zip_clean = str_pad(
+      str_extract(as.character(zipcode), "\\d{5}"),
+      width = 5,
+      side = "left",
+      pad = "0"),
+    
+    # 3. EDUCATION (Binary: 1 = 4-year/bachelor or post-graduate, 0 = below 4-year)
+    educ_binary = case_when(
+      is.na(education) | trimws(as.character(education)) == "" ~ NA_real_,
+      education %in% c("4-year or bachelor degree", "Post-graduate degree") ~ 1,
+      education %in% c(
+        "Some high school or less",
+        "High school graduate or GED",
+        "Some college, no degree",
+        "2-year or associate degree") ~ 0,
+      TRUE ~ NA_real_),
+    
+    # 4. RACE / ETHNICITY (Trinary: White non-Hispanic, Non-white non-Hispanic, Hispanic)
+    race_trinary = case_when(
+      tolower(trimws(as.character(hispanic))) == "yes" ~ "Hispanic",
+      tolower(trimws(as.character(hispanic))) == "no" &
+        !is.na(race) & trimws(as.character(race)) != "" &
+        tolower(trimws(as.character(race))) == "white" ~ "White non-Hispanic",
+      tolower(trimws(as.character(hispanic))) == "no" &
+        !is.na(race) & trimws(as.character(race)) != "" &
+        tolower(trimws(as.character(race))) != "white" ~ "Non-white non-Hispanic",
+      TRUE ~ NA_character_) %>%
+      factor(levels = c("White non-Hispanic", "Non-white non-Hispanic", "Hispanic")),
+    
+    # 5. INCOME (Two continuous versions in $1,000s: 1.5x top code vs. Pareto top code)
+    income_base = case_when(
+      is.na(income) | trimws(as.character(income)) == "" ~ NA_real_,
+      income == "Less than $15,000"            ~ 7.5,
+      income == "$15,000 to under $50,000"     ~ 32.5,
+      income == "$50,000 to under $75,000"     ~ 62.5,
+      income == "$75,000 to under $100,000"    ~ 87.5,
+      income == "$100,000 to under $150,000"   ~ 125,
+      income == "$150,000 to under $200,000"   ~ 175,
+      income == "More than $200,000"           ~ -999,
+      TRUE ~ NA_real_),
+    income_v1_15x = case_when(
+      is.na(income_base) ~ NA_real_,
+      income_base == -999 ~ 300,
+      TRUE ~ income_base),
+    income_v2_pareto = case_when(
+      is.na(income_base) ~ NA_real_,
+      income_base == -999 ~ 325,
+      TRUE ~ income_base)) %>%
+  select(-income_base) %>%
+  left_join(zip_lookup, by = c("zip_clean" = "zipcode")) %>%
+  mutate(
+    rural_urban = case_when(
+      is.na(population_density) ~ NA_character_,
+      population_density < 500  ~ "Rural",
+      TRUE                      ~ "Urban") %>%
+      factor(levels = c("Urban", "Rural")))
 
 personal <- personal %>%
-  left_join(VS_demo, by = "vsid")
-
+  left_join(VS_demo_clean, by = "vsid")
 
 #############################
 ###   Access demographics and hunting context questions via "personal".   ###
